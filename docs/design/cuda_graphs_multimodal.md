@@ -125,6 +125,7 @@ Models opt-in to encoder CUDA Graphs by implementing the [SupportsEncoderCudaGra
 | `InternVLChatModel` | `InternVL3.5`, `InternVL3`, `InternVL2.5`, `InternVL2` | ✅︎ | ✅︎ | ❌︎ |
 | `KimiVLForConditionalGeneration` | `Kimi-VL` | ✅︎ | ❌︎ | ❌︎ |
 | `Llama4ForConditionalGeneration` | `Llama 4` | ✅︎ | ❌︎ | ❌︎ |
+| `PixtralForConditionalGeneration` | `Ministral 3, Mistral 3, Mistral Large 3, Pixtral` (native Mistral format) | ✅︎ | ❌︎ | ❌︎ |
 | `Qwen2VLForConditionalGeneration` | `Qwen2-VL` | ✅︎ | ✅︎ | ❌︎ |
 | `Qwen2_5_VLForConditionalGeneration` | `Qwen2.5-VL` | ✅︎ | ✅︎ | ❌︎ |
 | `Qwen3VLForConditionalGeneration` | `Qwen3-VL` | ✅︎ | ✅︎ | ❌︎ |
@@ -135,6 +136,9 @@ Models opt-in to encoder CUDA Graphs by implementing the [SupportsEncoderCudaGra
 !!! note
     Encoder CUDA Graphs have currently been tested with `--mm-encoder-attn-backend=FLASH_ATTN` and `--mm-encoder-attn-backend=FLASHINFER` on Blackwell GPUs.
     For Qwen2-VL and Qwen2.5-VL only FA2 and FA3 has been tested.
+    Pixtral encoder CUDA Graphs do not support `TORCH_SDPA`, which resolves variable-length sequence boundaries on the host and therefore cannot be safely captured.
+    Pixtral encoder CUDA Graphs do not currently support FP8 encoder attention (`--mm-encoder-attn-dtype=fp8`).
+    Model Runner V2 does not yet implement encoder CUDA Graphs. With automatic runner selection, vLLM selects Model Runner V1 when this feature is enabled; explicitly forcing Model Runner V2 is rejected. Tower/connector LoRA also falls back to eager encoder execution.
 
 ## Configuration
 

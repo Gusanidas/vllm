@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
+import math
 from dataclasses import asdict
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import pytest
+import torch
 from mistral_common.multimodal import download_image
 from mistral_common.protocol.instruct.chunk import ImageURLChunk
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
@@ -12,13 +15,15 @@ from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 from mistral_common.tokens.tokenizers.multimodal import image_from_chunk
 from transformers import AutoProcessor
 
+import vllm.envs as envs
 from vllm import SamplingParams, TextPrompt, TokensPrompt
 from vllm.inputs import MultiModalDataBuiltins
 from vllm.logprobs import Logprob, SampleLogprobs
+from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.platforms import current_platform
 
 from ....utils import VLLM_PATH, large_gpu_test
-from ...utils import check_logprobs_close
+from ...utils import check_logprobs_close, dummy_hf_overrides
 
 if TYPE_CHECKING:
     from _typeshed import StrPath
@@ -121,6 +126,104 @@ FIXTURE_LOGPROBS_CHAT = {
 }
 
 OutputsLogprobs = list[tuple[list[int], str, SampleLogprobs | None]]
+
+
+def _get_encoder_cudagraph_stats(worker: Any) -> dict[str, Any]:
+    manager = worker.model_runner.encoder_cudagraph_manager
+    assert manager is not None
+    return manager.get_cumulative_stats()
+
+
+def _get_encoder_attention_backend(worker: Any) -> str:
+    model = worker.model_runner.get_model()
+    attention = model.vision_encoder._attention.varlen_attn
+    assert attention is not None
+    return attention.attn_backend.name
+
+
+def _check_encoder_cudagraph_outputs(worker: Any) -> dict[str, int]:
+    model = worker.model_runner.get_model()
+    manager = worker.model_runner.encoder_cudagraph_manager
+    assert manager is not None
+    assert manager.max_batch_size == 2
+
+    # Dummy weights are initialized with a much larger range than real vision
+    # weights, which makes small backend differences swamp the comparison.
+    # Reinitialize only the vision path; captured graphs retain these pointers.
+    roots = [model.vision_encoder, model.vision_language_adapter]
+    if model.pre_mm_projector_norm is not None:
+        roots.append(model.pre_mm_projector_norm)
+    if model.patch_merger is not None:
+        roots.append(model.patch_merger)
+
+    seen_parameters: set[int] = set()
+    parameter_index = 0
+    with torch.no_grad():
+        for root in roots:
+            for parameter in root.parameters():
+                if id(parameter) in seen_parameters:
+                    continue
+                seen_parameters.add(id(parameter))
+                generator = torch.Generator(device=parameter.device)
+                generator.manual_seed(1234 + parameter_index)
+                parameter.uniform_(-0.02, 0.02, generator=generator)
+                parameter_index += 1
+
+        for root in roots:
+            for module in root.modules():
+                if isinstance(module, RMSNorm):
+                    module.weight.fill_(1)
+
+    device = model.vision_encoder.device
+    patch_size = model.vision_args.patch_size
+    merge_size = model._encoder_spatial_merge_size
+    image_generator = torch.Generator(device="cpu")
+    image_generator.manual_seed(4321)
+
+    def make_image(output_grid: tuple[int, int]) -> torch.Tensor:
+        grid_h = output_grid[0] * merge_size
+        grid_w = output_grid[1] * merge_size
+        return torch.randn(
+            model.vision_args.num_channels,
+            grid_h * patch_size,
+            grid_w * patch_size,
+            generator=image_generator,
+        ).to(device)
+
+    images = [make_image((2, 4)), make_image((3, 2))]
+    max_budget = manager.token_budgets[-1]
+    max_output_side = model.vision_encoder.max_patches_per_side // merge_size
+    assert max_output_side**2 > max_budget
+    oversized_h = min(math.isqrt(max_budget) + 1, max_output_side)
+    oversized_w = (max_budget + oversized_h) // oversized_h
+    assert oversized_h * oversized_w > max_budget
+    assert oversized_w <= max_output_side
+    oversized_image = make_image((oversized_h, oversized_w))
+
+    before = manager.get_cumulative_stats()
+    cases = (
+        images,
+        [images[1]],
+        [images[0], oversized_image],
+    )
+    for case in cases:
+        with torch.inference_mode():
+            expected = model.embed_multimodal(images=case)
+            actual = manager.execute({"images": case})
+        assert len(actual) == len(expected)
+        for actual_item, expected_item in zip(actual, expected):
+            torch.testing.assert_close(
+                actual_item.float(),
+                expected_item.float(),
+                rtol=0.03,
+                atol=0.03,
+            )
+
+    after = manager.get_cumulative_stats()
+    return {
+        "graph_hits": after["graph_hits"] - before["graph_hits"],
+        "graph_misses": after["graph_misses"] - before["graph_misses"],
+    }
 
 
 # For the test author to store golden output in JSON
@@ -249,3 +352,84 @@ def test_chat_consolidated(vllm_runner, dtype: str, local_asset_server) -> None:
         name_0="h100_ref",
         name_1="output",
     )
+
+
+@large_gpu_test(min_gb=16)
+@pytest.mark.core_model
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize(
+    ("model_id", "token_budget", "mm_encoder_attn_backend"),
+    [
+        pytest.param(
+            MINISTRAL_3B_ID,
+            512,
+            "FLASH_ATTN",
+            id="ministral3-patch-merge-flash-attn",
+        ),
+        pytest.param(
+            PIXTRAL_ID,
+            1024,
+            "FLASHINFER",
+            id="pixtral-flashinfer",
+        ),
+    ],
+)
+def test_native_pixtral_encoder_cudagraph(
+    vllm_runner,
+    local_asset_server,
+    monkeypatch,
+    model_id: str,
+    token_budget: int,
+    mm_encoder_attn_backend: str,
+) -> None:
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    # The large-GPU marker queries CUDA memory during collection, so workers
+    # must not be forked from the CUDA-initialized pytest process.
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    # Exercise automatic fallback to the V1 runner, which implements encoder
+    # CUDA graphs. An explicit V2 selection is rejected during config validation.
+    monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
+    envs.disable_envs_cache()
+
+    try:
+        with vllm_runner(
+            model_id,
+            dtype="bfloat16",
+            tokenizer_mode="mistral",
+            config_format="mistral",
+            load_format="dummy",
+            max_model_len=4096,
+            limit_mm_per_prompt={"image": 2},
+            mm_encoder_attn_backend=mm_encoder_attn_backend,
+            hf_overrides=partial(
+                dummy_hf_overrides,
+                model_arch="PixtralForConditionalGeneration",
+            ),
+            compilation_config={
+                "cudagraph_mm_encoder": True,
+                "encoder_cudagraph_token_budgets": [token_budget],
+                "encoder_cudagraph_max_vision_items_per_batch": 2,
+            },
+        ) as vllm_model:
+            assert not vllm_model.llm.llm_engine.vllm_config.use_v2_model_runner
+            actual_backend = vllm_model.llm.collective_rpc(
+                _get_encoder_attention_backend
+            )[0]
+            assert actual_backend == mm_encoder_attn_backend
+            urls = [local_asset_server.url_for(url) for url in IMG_URLS[:2]]
+            outputs = vllm_model.llm.chat(
+                _create_msg_format(urls),
+                sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
+            )
+            stats = vllm_model.llm.collective_rpc(_get_encoder_cudagraph_stats)[0]
+            parity_stats = vllm_model.llm.collective_rpc(
+                _check_encoder_cudagraph_outputs
+            )[0]
+
+        assert len(outputs) == 1
+        assert len(outputs[0].outputs[0].token_ids) == 1
+        assert stats["graph_hits"] == len(urls)
+        assert stats["graph_misses"] == 0
+        assert parity_stats == {"graph_hits": 4, "graph_misses": 1}
+    finally:
+        envs.disable_envs_cache()

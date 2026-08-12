@@ -419,6 +419,7 @@ def test_v2_model_runner_accepts_routed_experts(monkeypatch):
         compilation_config=SimpleNamespace(
             mode=CompilationMode.NONE,
             pass_config=SimpleNamespace(enable_sp=False),
+            cudagraph_mm_encoder=False,
         ),
         cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
         ec_transfer_config=None,

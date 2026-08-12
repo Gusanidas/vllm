@@ -4,8 +4,9 @@
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
+import numpy as np
 import torch
 import torch.nn as nn
 from mistral_common.protocol.instruct.chunk import ImageChunk, TextChunk
@@ -26,6 +27,7 @@ from vllm.config.multimodal import BaseDummyOptions
 from vllm.distributed import divide, get_tensor_model_parallel_world_size
 from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.activation import SiluAndMul, get_act_and_mul_fn
+from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.conv import Conv2dLayer
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -68,10 +70,12 @@ from vllm.transformers_utils.processors.pixtral import (
 )
 from vllm.utils.collection_utils import is_list_of
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsEagle3,
+    SupportsEncoderCudaGraph,
     SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
@@ -82,6 +86,7 @@ from .utils import StageMissingLayer, init_vllm_registered_model, maybe_prefix
 from .vision import (
     VisionEncoderInfo,
     VisionFeatureSelectStrategy,
+    get_fp8_padded_hidden_size,
     is_vit_use_data_parallel,
     resolve_visual_encoder_outputs,
 )
@@ -103,6 +108,113 @@ PATCH_MERGE = "patch_merge"
 
 def _is_layer_none_or_staged(layer: nn.Module) -> bool:
     return layer is None or isinstance(layer, StageMissingLayer)
+
+
+def _as_image_list(
+    images: torch.Tensor | list[torch.Tensor],
+) -> list[torch.Tensor]:
+    return list(images) if isinstance(images, torch.Tensor) else images
+
+
+def _get_patch_grid_hws(
+    images: torch.Tensor | list[torch.Tensor], patch_size: int
+) -> list[tuple[int, int]]:
+    return [
+        (image.shape[-2] // patch_size, image.shape[-1] // patch_size)
+        for image in _as_image_list(images)
+    ]
+
+
+def _patchify_images(
+    images: torch.Tensor | list[torch.Tensor], patch_size: int
+) -> torch.Tensor:
+    """Pack variable-resolution images into Conv2d-sized image patches."""
+    patches = []
+    for image in _as_image_list(images):
+        grid_h = image.shape[-2] // patch_size
+        grid_w = image.shape[-1] // patch_size
+        image = image[:, : grid_h * patch_size, : grid_w * patch_size]
+        image_patches = image.unfold(1, patch_size, patch_size).unfold(
+            2, patch_size, patch_size
+        )
+        patches.append(
+            image_patches.permute(1, 2, 0, 3, 4).reshape(
+                grid_h * grid_w, image.shape[0], patch_size, patch_size
+            )
+        )
+    return torch.cat(patches)
+
+
+def _build_patch_merge_gather_idx(
+    grid_hws: list[tuple[int, int]], spatial_merge_size: int
+) -> torch.Tensor:
+    """Build patch indices in the same spatial order as ``unfold``."""
+    indices = []
+    offset = 0
+    for grid_h, grid_w in grid_hws:
+        index_grid = torch.arange(grid_h * grid_w).view(grid_h, grid_w)
+        indices.append(
+            index_grid.view(
+                grid_h // spatial_merge_size,
+                spatial_merge_size,
+                grid_w // spatial_merge_size,
+                spatial_merge_size,
+            )
+            .permute(0, 2, 1, 3)
+            .reshape(-1)
+            + offset
+        )
+        offset += grid_h * grid_w
+    return torch.cat(indices)
+
+
+def _gather_merged_patches(
+    x: torch.Tensor,
+    merge_gather_idx: torch.Tensor,
+    spatial_merge_size: int,
+) -> torch.Tensor:
+    hidden_size = x.shape[-1]
+    return (
+        x.index_select(0, merge_gather_idx)
+        .view(-1, spatial_merge_size**2, hidden_size)
+        .transpose(1, 2)
+        .reshape(-1, hidden_size * spatial_merge_size**2)
+    )
+
+
+def _get_packed_freqs_cis(
+    freqs_cis: torch.Tensor, grid_hws: list[tuple[int, int]]
+) -> torch.Tensor:
+    """Select row-major 2D RoPE frequencies for packed image grids."""
+    return torch.cat(
+        [
+            freqs_cis[:grid_h, :grid_w].reshape(-1, freqs_cis.shape[-1])
+            for grid_h, grid_w in grid_hws
+        ]
+    )
+
+
+def _validate_encoder_cudagraph_attn_backend(
+    attn_backend: AttentionBackendEnum,
+) -> None:
+    if attn_backend == AttentionBackendEnum.TORCH_SDPA:
+        raise ValueError(
+            "Pixtral encoder CUDA graphs do not support the TORCH_SDPA "
+            "multi-modal encoder attention backend because it resolves "
+            "variable-length sequence boundaries on the host. Select a "
+            "graph-safe backend such as FLASH_ATTN, TRITON_ATTN, or "
+            "FLASHINFER."
+        )
+
+
+def _validate_encoder_cudagraph_attention(attention: MMEncoderAttention) -> None:
+    _validate_encoder_cudagraph_attn_backend(attention.attn_backend)
+    if attention.fp8_enabled:
+        raise ValueError(
+            "Pixtral encoder CUDA graphs do not currently support FP8 encoder "
+            "attention. Remove --mm-encoder-attn-dtype=fp8 or disable encoder "
+            "CUDA graphs."
+        )
 
 
 class PixtralImagePixelInputs(TensorSchema):
@@ -292,7 +404,12 @@ class PixtralMultiModalProcessor(BaseMultiModalProcessor[PixtralProcessingInfo])
     dummy_inputs=PixtralDummyInputsBuilder,
 )
 class PixtralForConditionalGeneration(
-    nn.Module, SupportsLoRA, SupportsEagle3, SupportsMultiModal, SupportsPP
+    nn.Module,
+    SupportsLoRA,
+    SupportsEagle3,
+    SupportsMultiModal,
+    SupportsEncoderCudaGraph,
+    SupportsPP,
 ):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -323,6 +440,7 @@ class PixtralForConditionalGeneration(
         config = vllm_config.model_config.hf_config
         multimodal_config = vllm_config.model_config.multimodal_config
         self.config = config
+        self.model_config = vllm_config.model_config
         self.multimodal_config = multimodal_config
 
         dataclass_fields = {field.name for field in fields(VisionEncoderArgs)}
@@ -345,6 +463,7 @@ class PixtralForConditionalGeneration(
         with self._mark_tower_model(vllm_config, "image"):
             self.vision_encoder = VisionTransformer(
                 self.vision_args,
+                enable_cudagraph=vllm_config.compilation_config.cudagraph_mm_encoder,
                 prefix=maybe_prefix(prefix, "vision_encoder"),
             )
             self.pre_mm_projector_norm = (
@@ -368,6 +487,190 @@ class PixtralForConditionalGeneration(
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
         )
+
+    # -- SupportsEncoderCudaGraph protocol methods --
+
+    @property
+    def _encoder_spatial_merge_size(self) -> int:
+        return (
+            self.vision_args.spatial_merge_size if self.patch_merger is not None else 1
+        )
+
+    def get_encoder_cudagraph_config(self):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+
+        attention = self.vision_encoder._attention.varlen_attn
+        assert attention is not None
+        _validate_encoder_cudagraph_attention(attention)
+
+        buffer_keys = [
+            "pixel_values",
+            "freqs_cis",
+            "cu_seqlens",
+            "max_seqlen",
+            "sequence_lengths",
+        ]
+        if self.patch_merger is not None:
+            buffer_keys.append("merge_gather_idx")
+
+        return EncoderCudaGraphConfig(
+            modalities=["image"],
+            buffer_keys=buffer_keys,
+            out_hidden_size=self.config.text_config.hidden_size,
+        )
+
+    def get_encoder_cudagraph_budget_range(
+        self, vllm_config: VllmConfig
+    ) -> tuple[int, int]:
+        min_budget = 64
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            self.model_config.max_model_len,
+        )
+        return min_budget, max_budget
+
+    def _get_images(self, mm_kwargs: dict[str, Any]) -> list[torch.Tensor]:
+        images = mm_kwargs["images"]
+        assert isinstance(images, (list, torch.Tensor))
+        return _as_image_list(images)
+
+    def get_encoder_cudagraph_item_specs(self, mm_kwargs: dict[str, Any]):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+        patch_grid_hws = _get_patch_grid_hws(
+            self._get_images(mm_kwargs), self.vision_args.patch_size
+        )
+        merge_size = self._encoder_spatial_merge_size
+        return [
+            EncoderItemSpec(
+                input_size=grid_h * grid_w,
+                output_tokens=(grid_h // merge_size) * (grid_w // merge_size),
+            )
+            for grid_h, grid_w in patch_grid_hws
+        ]
+
+    def select_encoder_cudagraph_items(
+        self, mm_kwargs: dict[str, Any], indices: list[int]
+    ) -> dict[str, Any]:
+        images = self._get_images(mm_kwargs)
+        return {"images": [images[index] for index in indices]}
+
+    def _get_encoder_capture_grid_hws(
+        self, token_budget: int, max_batch_size: int
+    ) -> list[tuple[int, int]]:
+        merge_size = self._encoder_spatial_merge_size
+        max_output_side = self.vision_encoder.max_patches_per_side // merge_size
+        max_output_per_item = max_output_side**2
+        output_tokens_per_item = min(
+            (token_budget + max_batch_size - 1) // max_batch_size,
+            max_output_per_item,
+        )
+        # A near-square grid covers the per-item budget with little over-capture.
+        output_grid_h = min(math.isqrt(output_tokens_per_item - 1) + 1, max_output_side)
+        output_grid_w = (output_tokens_per_item + output_grid_h - 1) // output_grid_h
+        patch_grid = (
+            output_grid_h * merge_size,
+            output_grid_w * merge_size,
+        )
+        return [patch_grid] * max_batch_size
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphCaptureInputs,
+        )
+
+        patch_grid_hws = self._get_encoder_capture_grid_hws(
+            token_budget, max_batch_size
+        )
+        patch_size = self.vision_args.patch_size
+        pixel_values = torch.randn(
+            sum(grid_h * grid_w for grid_h, grid_w in patch_grid_hws),
+            self.vision_args.num_channels,
+            patch_size,
+            patch_size,
+            device=device,
+            dtype=dtype,
+        )
+
+        merge_size = self._encoder_spatial_merge_size
+        max_output_per_item = (
+            self.vision_encoder.max_patches_per_side // merge_size
+        ) ** 2
+        max_replay_seqlen = min(token_budget, max_output_per_item) * merge_size**2
+        max_capture_seqlen = max(grid_h * grid_w for grid_h, grid_w in patch_grid_hws)
+        metadata = self.vision_encoder.prepare_encoder_metadata(
+            patch_grid_hws,
+            spatial_merge_size=merge_size,
+            include_merge_gather_idx=self.patch_merger is not None,
+            max_batch_size=max_batch_size,
+            max_seqlen_override=max(max_replay_seqlen, max_capture_seqlen),
+            device=device,
+        )
+        return EncoderCudaGraphCaptureInputs(
+            values={"pixel_values": pixel_values, **metadata}
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphReplayBuffers,
+        )
+
+        images = self._get_images(mm_kwargs)
+        patch_size = self.vision_args.patch_size
+        patch_grid_hws = _get_patch_grid_hws(images, patch_size)
+        pixel_values = _patchify_images(images, patch_size)
+        metadata = self.vision_encoder.prepare_encoder_metadata(
+            patch_grid_hws,
+            spatial_merge_size=self._encoder_spatial_merge_size,
+            include_merge_gather_idx=self.patch_merger is not None,
+            max_batch_size=max_batch_size,
+            device=pixel_values.device,
+        )
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": pixel_values, **metadata}
+        )
+
+    def encoder_cudagraph_forward(
+        self, values: dict[str, torch.Tensor], path: str = "default"
+    ) -> torch.Tensor:
+        image_features = self.vision_encoder.forward_packed(
+            values["pixel_values"], encoder_metadata=values
+        )
+        if self.pre_mm_projector_norm is not None:
+            image_features = self.pre_mm_projector_norm(image_features)
+        if self.patch_merger is not None:
+            image_features = self.patch_merger.forward_packed(
+                image_features, values["merge_gather_idx"]
+            )
+        return self.vision_language_adapter(image_features)
+
+    def encoder_eager_forward(
+        self, mm_kwargs: dict[str, Any], path: str = "default"
+    ) -> torch.Tensor:
+        replay = self.prepare_encoder_cudagraph_replay_buffers(
+            mm_kwargs,
+            max_batch_size=len(self._get_images(mm_kwargs)),
+            max_frames_per_batch=0,
+            path=path,
+        )
+        values = {
+            key: value for key, value in replay.values.items() if value is not None
+        }
+        return self.encoder_cudagraph_forward(values, path=path)
 
     def _parse_and_validate_image_input(
         self, **kwargs: object
@@ -717,6 +1020,7 @@ class Attention(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         disable_tp: bool = False,
+        enable_cudagraph: bool = False,
     ):
         super().__init__()
         self.args = args
@@ -741,14 +1045,27 @@ class Attention(nn.Module):
             disable_tp=disable_tp,
         )
 
-        tp_size = 1 if disable_tp else get_tensor_model_parallel_world_size()
-        self.n_heads = divide(args.num_attention_heads, tp_size)
+        self.tp_size = 1 if disable_tp else get_tensor_model_parallel_world_size()
+        self.n_heads = divide(args.num_attention_heads, self.tp_size)
+        self.varlen_attn = (
+            MMEncoderAttention(
+                num_heads=self.n_heads,
+                head_size=self.head_dim,
+                scale=self.head_dim**-0.5,
+                prefix=f"{prefix}.attn",
+            )
+            if enable_cudagraph
+            else None
+        )
 
     def forward(
         self,
         x: torch.Tensor,
-        mask: torch.Tensor,
+        mask: torch.Tensor | None,
         freqs_cis: torch.Tensor,
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: torch.Tensor | None = None,
+        sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         batch, patches, _ = x.shape
 
@@ -760,7 +1077,17 @@ class Attention(nn.Module):
 
         q, k = apply_rotary_emb_vit(q, k, freqs_cis=freqs_cis)
 
-        if USE_XFORMERS_OPS:
+        if cu_seqlens is not None:
+            assert self.varlen_attn is not None
+            out = self.varlen_attn(
+                q,
+                k,
+                v,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                sequence_lengths=sequence_lengths,
+            )
+        elif USE_XFORMERS_OPS:
             out = xops.memory_efficient_attention(q, k, v, attn_bias=mask)
         else:
             q = q.transpose(1, 2)
@@ -781,6 +1108,7 @@ class TransformerBlock(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         disable_tp: bool = False,
+        enable_cudagraph: bool = False,
     ):
         super().__init__()
         self.attention = Attention(
@@ -788,6 +1116,7 @@ class TransformerBlock(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.attention",
             disable_tp=disable_tp,
+            enable_cudagraph=enable_cudagraph,
         )
         self.feed_forward = FeedForward(
             args.hidden_size,
@@ -802,11 +1131,19 @@ class TransformerBlock(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        mask: torch.Tensor,
+        mask: torch.Tensor | None,
         freqs_cis: torch.Tensor,
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: torch.Tensor | None = None,
+        sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         r = self.attention.forward(
-            self.attention_norm(x), mask=mask, freqs_cis=freqs_cis
+            self.attention_norm(x),
+            mask=mask,
+            freqs_cis=freqs_cis,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+            sequence_lengths=sequence_lengths,
         )
         h = x + r
         r = self.feed_forward.forward(self.ffn_norm(h))
@@ -821,6 +1158,7 @@ class Transformer(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         disable_tp: bool = False,
+        enable_cudagraph: bool = False,
     ):
         super().__init__()
         self.layers = torch.nn.ModuleList()
@@ -831,17 +1169,28 @@ class Transformer(nn.Module):
                     quant_config=quant_config,
                     prefix=f"{prefix}.layers.{idx}",
                     disable_tp=disable_tp,
+                    enable_cudagraph=enable_cudagraph,
                 )
             )
 
     def forward(
         self,
         x: torch.Tensor,
-        mask: torch.Tensor,
+        mask: torch.Tensor | None,
         freqs_cis: torch.Tensor | None,
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: torch.Tensor | None = None,
+        sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         for layer in self.layers:
-            x = layer(x, mask=mask, freqs_cis=freqs_cis)
+            x = layer(
+                x,
+                mask=mask,
+                freqs_cis=freqs_cis,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                sequence_lengths=sequence_lengths,
+            )
         return x
 
 
@@ -870,6 +1219,7 @@ class VisionTransformer(nn.Module):
         args: VisionEncoderArgs,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        enable_cudagraph: bool = False,
     ):
         super().__init__()
         self.args = args
@@ -887,10 +1237,14 @@ class VisionTransformer(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.transformer",
             disable_tp=disable_tp,
+            enable_cudagraph=enable_cudagraph,
         )
 
         head_dim = self.args.hidden_size // self.args.num_attention_heads
         assert head_dim % 2 == 0, "ROPE requires even head_dim"
+        self.fp8_padded_hidden_size = get_fp8_padded_hidden_size(
+            self.args.num_attention_heads, head_dim
+        )
         self._freqs_cis: torch.Tensor | None = None
 
     @property
@@ -906,6 +1260,10 @@ class VisionTransformer(nn.Module):
         return next(self.parameters()).dtype
 
     @property
+    def _attention(self) -> Attention:
+        return self.transformer.layers[0].attention
+
+    @property
     def freqs_cis(self) -> torch.Tensor:
         if self._freqs_cis is None:
             self._freqs_cis = precompute_freqs_cis_2d(
@@ -919,6 +1277,90 @@ class VisionTransformer(nn.Module):
             self._freqs_cis = self._freqs_cis.to(device=self.device)
 
         return self._freqs_cis
+
+    def prepare_encoder_metadata(
+        self,
+        grid_hws: list[tuple[int, int]],
+        *,
+        spatial_merge_size: int,
+        include_merge_gather_idx: bool,
+        max_batch_size: int | None = None,
+        max_seqlen_override: int | None = None,
+        device: torch.device | None = None,
+    ) -> dict[str, torch.Tensor | None]:
+        """Precompute every resolution-dependent input outside the graph."""
+        if device is None:
+            device = self.device
+
+        freqs_cis = _get_packed_freqs_cis(self.freqs_cis, grid_hws)
+
+        seq_lens = np.array(
+            [grid_h * grid_w for grid_h, grid_w in grid_hws], dtype=np.int32
+        )
+        cu_seqlens = np.concatenate(
+            [np.zeros(1, dtype=np.int32), seq_lens.cumsum(dtype=np.int32)]
+        )
+        if max_batch_size is not None and len(grid_hws) < max_batch_size:
+            cu_seqlens = np.concatenate(
+                [
+                    cu_seqlens,
+                    np.full(
+                        max_batch_size - len(grid_hws),
+                        cu_seqlens[-1],
+                        dtype=np.int32,
+                    ),
+                ]
+            )
+
+        attention = self._attention.varlen_attn
+        assert attention is not None
+        sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
+            attention.attn_backend, cu_seqlens, device
+        )
+        max_seqlen = (
+            max_seqlen_override
+            if max_seqlen_override is not None
+            else MMEncoderAttention.compute_max_seqlen(
+                attention.attn_backend, cu_seqlens
+            )
+        )
+        cu_seqlens_tensor = MMEncoderAttention.maybe_recompute_cu_seqlens(
+            attention.attn_backend,
+            cu_seqlens,
+            self.args.hidden_size,
+            self._attention.tp_size,
+            device,
+            fp8_padded_hidden_size=self.fp8_padded_hidden_size,
+        )
+        metadata = {
+            "freqs_cis": freqs_cis,
+            "cu_seqlens": cu_seqlens_tensor,
+            "max_seqlen": torch.tensor(max_seqlen, dtype=torch.int32),
+            "sequence_lengths": sequence_lengths,
+        }
+        if include_merge_gather_idx:
+            metadata["merge_gather_idx"] = _build_patch_merge_gather_idx(
+                grid_hws, spatial_merge_size
+            ).to(device=device, non_blocking=True)
+        return metadata
+
+    def forward_packed(
+        self,
+        pixel_values: torch.Tensor,
+        *,
+        encoder_metadata: dict[str, torch.Tensor],
+    ) -> torch.Tensor:
+        patch_embeds = self.patch_conv(pixel_values.to(self.dtype)).flatten(1)
+        patch_embeds = self.ln_pre(patch_embeds.unsqueeze(0))
+        out = self.transformer(
+            patch_embeds,
+            mask=None,
+            freqs_cis=encoder_metadata["freqs_cis"],
+            cu_seqlens=encoder_metadata["cu_seqlens"],
+            max_seqlen=encoder_metadata["max_seqlen"],
+            sequence_lengths=encoder_metadata.get("sequence_lengths"),
+        )
+        return out.squeeze(0)
 
     def forward(
         self,
@@ -1023,6 +1465,12 @@ class PatchMerger(nn.Module):
 
         # x is (N / spatial_merge_size ** 2, vision_encoder_dim)
         return x
+
+    def forward_packed(
+        self, x: torch.Tensor, merge_gather_idx: torch.Tensor
+    ) -> torch.Tensor:
+        x = _gather_merged_patches(x, merge_gather_idx, self.spatial_merge_size)
+        return self.merging_layer(x)
 
     def permute(
         self,
