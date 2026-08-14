@@ -106,6 +106,12 @@ except ImportError:
 PATCH_MERGE = "patch_merge"
 
 
+@dataclass(frozen=True)
+class _EncoderCudaGraphPaddingDescriptor:
+    total_rows: int
+    tail_sequence_idx: int
+
+
 def _is_layer_none_or_staged(layer: nn.Module) -> bool:
     return layer is None or isinstance(layer, StageMissingLayer)
 
@@ -123,6 +129,107 @@ def _get_patch_grid_hws(
         (image.shape[-2] // patch_size, image.shape[-1] // patch_size)
         for image in _as_image_list(images)
     ]
+
+
+def _build_encoder_cu_seqlens(
+    grid_hws: list[tuple[int, int]], max_num_sequences: int | None = None
+) -> np.ndarray:
+    """Build raw prefix sums, optionally reserving zero-length sequences."""
+    if max_num_sequences is not None and len(grid_hws) > max_num_sequences:
+        raise ValueError(
+            f"Got {len(grid_hws)} sequences for {max_num_sequences} slots."
+        )
+
+    seq_lens = np.array(
+        [grid_h * grid_w for grid_h, grid_w in grid_hws], dtype=np.int32
+    )
+    cu_seqlens = np.concatenate(
+        [np.zeros(1, dtype=np.int32), seq_lens.cumsum(dtype=np.int32)]
+    )
+    if max_num_sequences is not None and len(grid_hws) < max_num_sequences:
+        cu_seqlens = np.concatenate(
+            [
+                cu_seqlens,
+                np.full(
+                    max_num_sequences - len(grid_hws),
+                    cu_seqlens[-1],
+                    dtype=np.int32,
+                ),
+            ]
+        )
+    return cu_seqlens
+
+
+def _pad_encoder_cudagraph_cu_seqlens(
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    descriptor: _EncoderCudaGraphPaddingDescriptor,
+    attn_backend: AttentionBackendEnum,
+    hidden_size_per_rank: int,
+) -> None:
+    """Copy replay offsets and append a sequence covering captured tail rows."""
+    if dst.shape != src.shape:
+        raise ValueError(
+            "Encoder CUDA graph cu_seqlens shape changed between capture and replay: "
+            f"{tuple(dst.shape)} != {tuple(src.shape)}."
+        )
+
+    dst.copy_(src)
+    tail_boundary = descriptor.tail_sequence_idx + 1
+    if attn_backend == AttentionBackendEnum.FLASHINFER:
+        if dst.numel() % 2 != 0:
+            raise ValueError("FlashInfer cu_seqlens must contain equal QKO/V sections.")
+        section_size = dst.numel() // 2
+        if tail_boundary >= section_size:
+            raise ValueError("FlashInfer cu_seqlens has no reserved tail boundary.")
+
+        qko_total = descriptor.total_rows * hidden_size_per_rank
+        dst[tail_boundary:section_size].fill_(qko_total)
+        dst[section_size + tail_boundary :].fill_(qko_total * 3)
+    else:
+        if tail_boundary >= dst.numel():
+            raise ValueError("cu_seqlens has no reserved tail boundary.")
+        dst[tail_boundary:].fill_(descriptor.total_rows)
+
+
+def _pad_encoder_cudagraph_sequence_lengths(
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    descriptor: _EncoderCudaGraphPaddingDescriptor,
+) -> None:
+    """Copy FlashInfer lengths and assign the captured tail to the spare slot."""
+    if dst.shape != src.shape:
+        raise ValueError(
+            "Encoder CUDA graph sequence_lengths shape changed between capture and "
+            f"replay: {tuple(dst.shape)} != {tuple(src.shape)}."
+        )
+    if descriptor.tail_sequence_idx >= dst.numel():
+        raise ValueError("sequence_lengths has no reserved tail slot.")
+
+    dst.copy_(src)
+    dst[descriptor.tail_sequence_idx].fill_(descriptor.total_rows)
+    dst[descriptor.tail_sequence_idx].sub_(src.sum())
+
+
+def _get_encoder_cudagraph_max_seqlen(
+    attn_backend: AttentionBackendEnum, total_rows: int
+) -> int:
+    """Return a backend-valid max sequence length covering the padded tail."""
+    return MMEncoderAttention.compute_max_seqlen(
+        attn_backend, np.array([0, total_rows], dtype=np.int32)
+    )
+
+
+def _pad_encoder_cudagraph_max_seqlen(
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    descriptor: _EncoderCudaGraphPaddingDescriptor,
+    attn_backend: AttentionBackendEnum,
+) -> None:
+    """Keep max_seqlen large enough for the synthetic captured tail."""
+    if dst.numel() != 1 or src.numel() != 1:
+        raise ValueError("Encoder CUDA graph max_seqlen must have one element.")
+    dst.fill_(_get_encoder_cudagraph_max_seqlen(attn_backend, descriptor.total_rows))
 
 
 def _patchify_images(
@@ -496,12 +603,62 @@ class PixtralForConditionalGeneration(
             self.vision_args.spatial_merge_size if self.patch_merger is not None else 1
         )
 
+    @property
+    def _encoder_cudagraph_padding_descriptors(
+        self,
+    ) -> dict[int, _EncoderCudaGraphPaddingDescriptor]:
+        descriptors = self.__dict__.get("_encoder_cg_padding_descriptors")
+        if descriptors is None:
+            descriptors = {}
+            self.__dict__["_encoder_cg_padding_descriptors"] = descriptors
+        return descriptors
+
     def get_encoder_cudagraph_config(self):
         from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
 
-        attention = self.vision_encoder._attention.varlen_attn
+        attention_layer = self.vision_encoder._attention
+        attention = attention_layer.varlen_attn
         assert attention is not None
         _validate_encoder_cudagraph_attention(attention)
+
+        descriptors = self._encoder_cudagraph_padding_descriptors
+        attn_backend = attention.attn_backend
+        hidden_size_per_rank = self.vision_args.hidden_size // attention_layer.tp_size
+
+        def get_descriptor(
+            dst: torch.Tensor,
+        ) -> _EncoderCudaGraphPaddingDescriptor:
+            descriptor = descriptors.get(dst.data_ptr())
+            if descriptor is None:
+                raise RuntimeError(
+                    "Missing Pixtral encoder CUDA graph padding descriptor."
+                )
+            return descriptor
+
+        def pad_cu_seqlens(dst: torch.Tensor, src: torch.Tensor) -> None:
+            _pad_encoder_cudagraph_cu_seqlens(
+                dst,
+                src,
+                get_descriptor(dst),
+                attn_backend,
+                hidden_size_per_rank,
+            )
+
+        def pad_max_seqlen(dst: torch.Tensor, src: torch.Tensor) -> None:
+            _pad_encoder_cudagraph_max_seqlen(
+                dst, src, get_descriptor(dst), attn_backend
+            )
+
+        padding_logics = {
+            "cu_seqlens": pad_cu_seqlens,
+            "max_seqlen": pad_max_seqlen,
+        }
+        if attn_backend == AttentionBackendEnum.FLASHINFER:
+
+            def pad_sequence_lengths(dst: torch.Tensor, src: torch.Tensor) -> None:
+                _pad_encoder_cudagraph_sequence_lengths(dst, src, get_descriptor(dst))
+
+            padding_logics["sequence_lengths"] = pad_sequence_lengths
 
         buffer_keys = [
             "pixel_values",
@@ -517,6 +674,7 @@ class PixtralForConditionalGeneration(
             modalities=["image"],
             buffer_keys=buffer_keys,
             out_hidden_size=self.config.text_config.hidden_size,
+            padding_logics=padding_logics,
         )
 
     def get_encoder_cudagraph_budget_range(
@@ -599,24 +757,41 @@ class PixtralForConditionalGeneration(
             device=device,
             dtype=dtype,
         )
+        total_rows = pixel_values.shape[0]
 
         merge_size = self._encoder_spatial_merge_size
-        max_output_per_item = (
-            self.vision_encoder.max_patches_per_side // merge_size
-        ) ** 2
-        max_replay_seqlen = min(token_budget, max_output_per_item) * merge_size**2
-        max_capture_seqlen = max(grid_h * grid_w for grid_h, grid_w in patch_grid_hws)
+        attention = self.vision_encoder._attention.varlen_attn
+        assert attention is not None
         metadata = self.vision_encoder.prepare_encoder_metadata(
             patch_grid_hws,
             spatial_merge_size=merge_size,
             include_merge_gather_idx=self.patch_merger is not None,
-            max_batch_size=max_batch_size,
-            max_seqlen_override=max(max_replay_seqlen, max_capture_seqlen),
+            # The extra raw sequence is rewritten to cover unused captured rows.
+            # Padding before backend transforms keeps FlashInfer's QKO/V section
+            # boundaries identical between capture and replay.
+            max_batch_size=max_batch_size + 1,
+            max_seqlen_override=_get_encoder_cudagraph_max_seqlen(
+                attention.attn_backend, total_rows
+            ),
             device=device,
         )
-        return EncoderCudaGraphCaptureInputs(
-            values={"pixel_values": pixel_values, **metadata}
+        values: dict[str, torch.Tensor] = {"pixel_values": pixel_values}
+        values.update(
+            {key: value for key, value in metadata.items() if value is not None}
         )
+
+        descriptor = _EncoderCudaGraphPaddingDescriptor(
+            total_rows=total_rows,
+            tail_sequence_idx=max_batch_size,
+        )
+        for key in ("cu_seqlens", "max_seqlen", "sequence_lengths"):
+            value = values.get(key)
+            if value is not None:
+                self._encoder_cudagraph_padding_descriptors[value.data_ptr()] = (
+                    descriptor
+                )
+
+        return EncoderCudaGraphCaptureInputs(values=values)
 
     def prepare_encoder_cudagraph_replay_buffers(
         self,
@@ -637,7 +812,9 @@ class PixtralForConditionalGeneration(
             patch_grid_hws,
             spatial_merge_size=self._encoder_spatial_merge_size,
             include_merge_gather_idx=self.patch_merger is not None,
-            max_batch_size=max_batch_size,
+            # Reserve the same raw tail sequence as capture before applying any
+            # backend-specific cu_seqlens transform.
+            max_batch_size=max_batch_size + 1,
             device=pixel_values.device,
         )
         return EncoderCudaGraphReplayBuffers(
@@ -1294,23 +1471,7 @@ class VisionTransformer(nn.Module):
 
         freqs_cis = _get_packed_freqs_cis(self.freqs_cis, grid_hws)
 
-        seq_lens = np.array(
-            [grid_h * grid_w for grid_h, grid_w in grid_hws], dtype=np.int32
-        )
-        cu_seqlens = np.concatenate(
-            [np.zeros(1, dtype=np.int32), seq_lens.cumsum(dtype=np.int32)]
-        )
-        if max_batch_size is not None and len(grid_hws) < max_batch_size:
-            cu_seqlens = np.concatenate(
-                [
-                    cu_seqlens,
-                    np.full(
-                        max_batch_size - len(grid_hws),
-                        cu_seqlens[-1],
-                        dtype=np.int32,
-                    ),
-                ]
-            )
+        cu_seqlens = _build_encoder_cu_seqlens(grid_hws, max_batch_size)
 
         attention = self._attention.varlen_attn
         assert attention is not None
@@ -1335,7 +1496,9 @@ class VisionTransformer(nn.Module):
         metadata = {
             "freqs_cis": freqs_cis,
             "cu_seqlens": cu_seqlens_tensor,
-            "max_seqlen": torch.tensor(max_seqlen, dtype=torch.int32),
+            # Keep this one-dimensional so the encoder CUDA graph manager can
+            # apply model-specific padding instead of its scalar fast path.
+            "max_seqlen": torch.tensor([max_seqlen], dtype=torch.int32),
             "sequence_lengths": sequence_lengths,
         }
         if include_merge_gather_idx:

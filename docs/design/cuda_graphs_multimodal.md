@@ -138,7 +138,6 @@ Models opt-in to encoder CUDA Graphs by implementing the [SupportsEncoderCudaGra
     For Qwen2-VL and Qwen2.5-VL only FA2 and FA3 has been tested.
     Pixtral encoder CUDA Graphs do not support `TORCH_SDPA`, which resolves variable-length sequence boundaries on the host and therefore cannot be safely captured.
     Pixtral encoder CUDA Graphs do not currently support FP8 encoder attention (`--mm-encoder-attn-dtype=fp8`).
-    Model Runner V2 does not yet implement encoder CUDA Graphs. With automatic runner selection, vLLM selects Model Runner V1 when this feature is enabled; explicitly forcing Model Runner V2 is rejected. Tower/connector LoRA also falls back to eager encoder execution.
 
 ## Configuration
 

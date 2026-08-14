@@ -129,7 +129,7 @@ OutputsLogprobs = list[tuple[list[int], str, SampleLogprobs | None]]
 
 
 def _get_encoder_cudagraph_stats(worker: Any) -> dict[str, Any]:
-    manager = worker.model_runner.encoder_cudagraph_manager
+    manager = worker.model_runner.model_state.encoder_runner.cudagraph_manager
     assert manager is not None
     return manager.get_cumulative_stats()
 
@@ -143,7 +143,7 @@ def _get_encoder_attention_backend(worker: Any) -> str:
 
 def _check_encoder_cudagraph_outputs(worker: Any) -> dict[str, int]:
     model = worker.model_runner.get_model()
-    manager = worker.model_runner.encoder_cudagraph_manager
+    manager = worker.model_runner.model_state.encoder_runner.cudagraph_manager
     assert manager is not None
     assert manager.max_batch_size == 2
 
@@ -354,6 +354,9 @@ def test_chat_consolidated(vllm_runner, dtype: str, local_asset_server) -> None:
     )
 
 
+# Native Pixtral needs Mistral chat templating to insert a variable-length
+# image-token grid for each input resolution. The shared test_vit_cudagraph.py
+# harness accepts only static string prompts, so this coverage stays here.
 @large_gpu_test(min_gb=16)
 @pytest.mark.core_model
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
@@ -386,9 +389,8 @@ def test_native_pixtral_encoder_cudagraph(
     # The large-GPU marker queries CUDA memory during collection, so workers
     # must not be forked from the CUDA-initialized pytest process.
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-    # Exercise automatic fallback to the V1 runner, which implements encoder
-    # CUDA graphs. An explicit V2 selection is rejected during config validation.
-    monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
+    # Exercise encoder graph capture and replay through Model Runner V2.
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     envs.disable_envs_cache()
 
     try:
@@ -411,7 +413,7 @@ def test_native_pixtral_encoder_cudagraph(
                 "encoder_cudagraph_max_vision_items_per_batch": 2,
             },
         ) as vllm_model:
-            assert not vllm_model.llm.llm_engine.vllm_config.use_v2_model_runner
+            assert vllm_model.llm.llm_engine.vllm_config.use_v2_model_runner
             actual_backend = vllm_model.llm.collective_rpc(
                 _get_encoder_attention_backend
             )[0]
